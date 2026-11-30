@@ -53,6 +53,10 @@ pub enum ExitKind {
     /// A portal session nobody completed, or a run that could not raise
     /// one at all.
     Unproductive,
+    /// NetworkManager went away before the run could tell whether a
+    /// portal was needed. Nothing was shown, so there is no display to
+    /// give back; the next check comes at the online cadence.
+    Undecided,
 }
 
 #[derive(Debug, Parser)]
@@ -549,7 +553,7 @@ impl Cli {
     /// spins.
     pub fn wait_before_exit(&self, outcome: ExitKind) -> Duration {
         let seconds = match outcome {
-            ExitKind::Online => self.recheck_interval,
+            ExitKind::Online | ExitKind::Undecided => self.recheck_interval,
             ExitKind::Unproductive => self.retry_after.unwrap_or(self.recheck_interval),
         };
         Duration::from_secs(seconds)
@@ -894,6 +898,19 @@ mod tests {
         assert_eq!(
             c.wait_before_exit(ExitKind::Unproductive),
             Duration::from_secs(21600)
+        );
+    }
+
+    /// NetworkManager restarting mid-run says nothing about the site, and
+    /// no portal held the display, so it must not cost the device the
+    /// long wait: an offline screen would go without a portal for hours.
+    #[test]
+    fn losing_networkmanager_waits_like_a_healthy_screen() {
+        let c = cli(&["--recheck-interval", "300", "--retry-after", "21600"]);
+
+        assert_eq!(
+            c.wait_before_exit(ExitKind::Undecided),
+            Duration::from_secs(300)
         );
     }
 
