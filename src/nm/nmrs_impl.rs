@@ -65,6 +65,33 @@ pub enum EapServerCheck {
     Insecure,
 }
 
+/// D-Bus errors that mean NetworkManager is not on the bus, rather than
+/// that it answered and said no.
+const NM_GONE: &[&str] = &[
+    "org.freedesktop.DBus.Error.ServiceUnknown",
+    "org.freedesktop.DBus.Error.NameHasNoOwner",
+    "org.freedesktop.DBus.Error.NoReply",
+    "org.freedesktop.DBus.Error.Disconnected",
+];
+
+/// Turn an nmrs error into ours.
+///
+/// NetworkManager restarting mid-run (a host update, the supervisor, a
+/// crash) fails whatever call is in flight with `NoReply`, and every call
+/// after it with `ServiceUnknown` until it is back. That is the same
+/// condition as not reaching it at start-up, so it gets the same error,
+/// [`NetworkError::Unreachable`], instead of reading as a fault in
+/// whatever we happened to be asking at the time. nmrs only hands the
+/// D-Bus error back as text, hence the match on its name.
+fn nm_error(e: impl std::fmt::Display) -> NetworkError {
+    let message = e.to_string();
+    if NM_GONE.iter().any(|name| message.contains(name)) {
+        NetworkError::Unreachable(message)
+    } else {
+        NetworkError::Other(message)
+    }
+}
+
 /// How many times to list NetworkManager's devices before giving up.
 const DEVICE_LIST_ATTEMPTS: u32 = 4;
 /// The pause between those attempts.
@@ -169,7 +196,7 @@ impl NmrsControl {
             self.nm.list_wifi_devices()
         })
         .await
-        .map_err(|e| NetworkError::Other(e.to_string()))
+        .map_err(nm_error)
     }
 
     /// The first NetworkManager device other than ours that `matches`,
@@ -853,7 +880,7 @@ impl NetworkControl for NmrsControl {
                 debug!("NetworkManager connectivity checking is disabled");
                 Ok(Connectivity::Unknown)
             }
-            Err(e) => Err(NetworkError::Other(e.to_string())),
+            Err(e) => Err(nm_error(e)),
         }
     }
 
@@ -957,11 +984,7 @@ impl NetworkControl for NmrsControl {
     }
 
     async fn saved_wifi_profile_count(&self) -> Result<usize, NetworkError> {
-        let saved = self
-            .nm
-            .list_saved_connections()
-            .await
-            .map_err(|e| NetworkError::Other(e.to_string()))?;
+        let saved = self.nm.list_saved_connections().await.map_err(nm_error)?;
 
         Ok(saved
             .iter()
@@ -1011,7 +1034,7 @@ impl NetworkControl for NmrsControl {
             .nm
             .list_access_points(Some(&device.interface))
             .await
-            .map_err(|e| NetworkError::Other(e.to_string()))?;
+            .map_err(nm_error)?;
 
         let out: Vec<WifiNetwork> = aps
             .iter()
@@ -1184,11 +1207,7 @@ impl NetworkControl for NmrsControl {
     }
 
     async fn station_profile_uuids(&self, ssid: &Ssid) -> Result<Vec<String>, NetworkError> {
-        let saved = self
-            .nm
-            .list_saved_connections()
-            .await
-            .map_err(|e| NetworkError::Other(e.to_string()))?;
+        let saved = self.nm.list_saved_connections().await.map_err(nm_error)?;
 
         Ok(saved
             .into_iter()
@@ -1210,7 +1229,7 @@ impl NetworkControl for NmrsControl {
             // Already gone — nmrs deletes a fresh profile itself when its
             // activation fails — is what we wanted.
             Err(ConnectionError::SavedConnectionNotFound(_)) => Ok(()),
-            Err(e) => Err(NetworkError::Other(e.to_string())),
+            Err(e) => Err(nm_error(e)),
         }
     }
 
@@ -1218,7 +1237,7 @@ impl NetworkControl for NmrsControl {
         self.nm
             .set_wireless_enabled(enabled)
             .await
-            .map_err(|e| NetworkError::Other(e.to_string()))
+            .map_err(nm_error)
     }
 
     async fn restore(&self, device: &DeviceInfo) -> Result<(), NetworkError> {
@@ -1234,11 +1253,7 @@ impl NetworkControl for NmrsControl {
     }
 
     async fn sweep_stale_ap_profiles(&self, interface: &str) -> Result<usize, NetworkError> {
-        let saved = self
-            .nm
-            .list_saved_connections()
-            .await
-            .map_err(|e| NetworkError::Other(e.to_string()))?;
+        let saved = self.nm.list_saved_connections().await.map_err(nm_error)?;
 
         let mut removed = 0;
         for c in saved {
@@ -1890,5 +1905,30 @@ mod tests {
 
         assert_eq!(listed, Ok(1));
         assert_eq!(calls.get(), 1);
+    }
+
+    /// NetworkManager restarting mid-run: the call in flight gets
+    /// `NoReply`, the ones after it `ServiceUnknown`. Both are the bus
+    /// telling us NetworkManager is not there, as at start-up.
+    #[test]
+    fn networkmanager_leaving_the_bus_is_unreachable() {
+        for message in [
+            "D-Bus error: org.freedesktop.DBus.Error.ServiceUnknown: The name org.freedesktop.NetworkManager was not provided by any .service files",
+            "D-Bus error: org.freedesktop.DBus.Error.NoReply: Message recipient disconnected from message bus without replying",
+            "D-Bus error: org.freedesktop.DBus.Error.NameHasNoOwner: Could not get owner of name",
+        ] {
+            assert!(
+                matches!(nm_error(message), NetworkError::Unreachable(_)),
+                "{message}"
+            );
+        }
+    }
+
+    /// NetworkManager answering with an error is still a NetworkManager
+    /// error, not a missing NetworkManager.
+    #[test]
+    fn an_answer_from_networkmanager_is_not_unreachable() {
+        let message = "D-Bus error: org.freedesktop.DBus.Error.UnknownMethod: Object does not exist at path /org/freedesktop/NetworkManager/Devices/34";
+        assert!(matches!(nm_error(message), NetworkError::Other(_)));
     }
 }

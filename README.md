@@ -462,7 +462,9 @@ wifi-connect --recheck-interval 300 --retry-after 21600
 - **`--retry-after`** — how long to wait after a portal session nobody
   completed. Longer, because that session just held the display for a
   quarter of an hour: an unjoinable site with a five-minute retry never
-  shows content again.
+  shows content again. A run that lost NetworkManager before it could
+  decide (exit 5, usually a NetworkManager restart) showed nothing, so it
+  waits `--recheck-interval` instead.
 
 Both default to 0, which exits immediately — keep it that way wherever
 something else owns the schedule, or the next tick will land while the
@@ -622,7 +624,7 @@ failed unit.
 | 1 | anything not listed below | yes |
 | 3 | no WiFi device on this machine | no — nothing to configure |
 | 4 | adapter cannot do AP mode, is unmanaged, or the radio is blocked | no — a hardware fact |
-| 5 | NetworkManager is unreachable over the bus | yes |
+| 5 | NetworkManager is unreachable over the bus, at start-up or because it left the bus mid-run | yes |
 | 6 | the activity timeout elapsed with no join | no — the ordinary "nobody came" ending |
 | 7 | the portal could not bind its address or port | yes — it will recur until something changes |
 
