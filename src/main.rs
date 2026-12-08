@@ -377,13 +377,17 @@ async fn run(args: Cli, dhcp_range: cli::DhcpRange) -> ExitCode {
         }
         Ok(Some(d)) => d,
         Err(e) => {
+            // NetworkManager leaving the bus (a restart, usually) means we
+            // never found out whether a portal was needed. Checking again
+            // after --retry-after would leave an offline screen without a
+            // portal for hours over a blip of a few seconds.
+            let (kind, reason) = if matches!(e, nm::NetworkError::Unreachable(_)) {
+                (cli::ExitKind::Undecided, "NetworkManager went away")
+            } else {
+                (cli::ExitKind::Unproductive, "the portal could not start")
+            };
             let code = app::report(&Err(e)) as u8;
-            wait_before_exit(
-                (),
-                args.wait_before_exit(cli::ExitKind::Unproductive),
-                "the portal could not start",
-            )
-            .await;
+            wait_before_exit((), args.wait_before_exit(kind), reason).await;
             return ExitCode::from(code);
         }
     };
