@@ -361,7 +361,7 @@ pub struct Cli {
 /// Where this project's own builds report.
 ///
 /// A DSN is a write-only ingestion key, meant to ship inside the client.
-pub const DEFAULT_SENTRY_DSN: &str = "https://dccda39f7888b5d1c3c5974d9ad3ba3f@o4512299107287040.ingest.us.sentry.io/4512299111088128";
+pub const DEFAULT_SENTRY_DSN: &str = "https://17f0555cbe2177e241d875f8cdf998c3@sentry.srly.io/8";
 
 /// A DHCP pool, parsed from `first,last`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
