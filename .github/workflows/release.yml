@@ -95,7 +95,7 @@ jobs:
       # workflow run, and a release binary must not be linked against
       # build outputs this run did not produce. A clean build costs a few
       # minutes per tag; a poisoned cache would ship in every artifact.
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
           tool: cross
       - run: cross build --release --locked --target ${{ matrix.target }}
@@ -430,7 +430,7 @@ jobs:
         with:
           subject-path: "dist/*.tar.gz"
 
-      - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+      - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           files: dist/*
           generate_release_notes: true
