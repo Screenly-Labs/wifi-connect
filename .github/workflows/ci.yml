@@ -217,24 +217,27 @@ jobs:
 
       # Registers binfmt handlers so the runner can execute a foreign-arch
       # binary. Without this the smoke-run below dies with
-      # "exec format error" — running an arm64 container on an amd64 host
-      # still needs emulation; the --platform flag alone does not provide
-      # it. (The release image build needs no QEMU, because it only COPYs
-      # binaries that cross has already produced.)
+      # "exec format error". (The release image build needs no QEMU,
+      # because it only COPYs binaries that cross has already produced.)
       - if: matrix.arch != 'amd64'
         uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
 
       # Upstream shipped an empty ARMv6 container for three years because
       # nothing ever executed the artifact. Prove each one runs.
+      #
+      # The musl binaries are fully static, so with binfmt registered they
+      # run straight on the host; no foreign-arch rootfs is needed. This
+      # used to `docker run` them inside alpine pulled from Docker Hub,
+      # which made the job depend on Docker Hub auth and broke whenever the
+      # runner's registry credentials were rejected ("unauthorized:
+      # incorrect username or password", seen on Dependabot PRs #89/#90).
       - name: the binary executes on its target architecture
         run: |
-          if [ "${{ matrix.arch }}" = "amd64" ]; then
-            ./dist/wifi-connect-amd64 --version
-          else
-            docker run --rm --platform ${{ matrix.platform }} \
-              -v "$PWD/dist:/d" --entrypoint /d/wifi-connect-${{ matrix.arch }} \
-              docker.io/library/alpine:3.21 --version
-          fi
+          bin=./dist/wifi-connect-${{ matrix.arch }}
+          file "${bin}"
+          file "${bin}" | grep -Eq 'static(ally|-pie) linked' \
+            || { echo "::error::${bin} is not statically linked"; exit 1; }
+          "${bin}" --version
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
