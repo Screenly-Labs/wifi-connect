@@ -15,8 +15,48 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-D warnings"
+  # Incremental artifacts are large, change on every build and are never
+  # reused across CI runs, so they would only bloat the cargo caches below.
+  CARGO_INCREMENTAL: "0"
 
 jobs:
+  # Only first-party (`actions/*`, `github/*`) and official vendor actions
+  # may run in this repository's workflows, and only pinned to a full
+  # commit SHA. Community and single-maintainer actions are replaced by
+  # plain `run:` steps (see "install cross" below for the pattern).
+  #
+  # Adding an owner here is a deliberate decision, not a way to make this
+  # job pass.
+  action-allowlist:
+    name: workflow actions are allowlisted and SHA-pinned
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: every uses is an allowlisted owner pinned by SHA
+        run: |
+          allowed='actions|github|docker|oven-sh|sigstore|snapcore|softprops'
+          status=0
+          # Every `uses:` line, as file:line:text. Comments are skipped.
+          refs="$(grep -rnE '^[[:space:]]*(-[[:space:]]*)?uses:' .github || true)"
+          [ -n "${refs}" ] || { echo "::error::found no uses: lines under .github"; exit 1; }
+          while IFS= read -r ref; do
+            file="${ref%%:*}"; rest="${ref#*:}"; line="${rest%%:*}"
+            action="$(printf '%s\n' "${rest#*:}" \
+              | sed -E 's/^[[:space:]]*(-[[:space:]]*)?uses:[[:space:]]*//; s/[[:space:]]*#.*$//; s/^["'\'']//; s/["'\'']$//')"
+            if ! printf '%s\n' "${action}" | grep -qE "^(${allowed})/"; then
+              echo "::error file=${file},line=${line}::${action} is not an allowlisted action owner (${allowed//|/, }). Replace it with a run: step."
+              status=1
+            elif ! printf '%s\n' "${action}" | grep -qE '@[0-9a-f]{40}$'; then
+              echo "::error file=${file},line=${line}::${action} must be pinned to a full commit SHA"
+              status=1
+            fi
+          done <<< "${refs}"
+          [ "${status}" -eq 0 ] && echo "all $(printf '%s\n' "${refs}" | wc -l) action references are allowlisted and SHA-pinned"
+          exit "${status}"
+
+
   ui:
     name: portal (bun + tailwind)
     runs-on: ubuntu-24.04
@@ -56,14 +96,36 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # The key covers everything that invalidates a build: the toolchain
+      # channel, every manifest and the lockfile. restore-keys lets a
+      # lockfile bump start from the previous cache instead of from
+      # nothing.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          shared-key: lint
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: cargo-lint-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', '**/Cargo.toml', 'Cargo.lock') }}
+          restore-keys: cargo-lint-${{ runner.os }}-
       - run: cargo fmt --all -- --check
       - run: cargo clippy --all-targets --all-features
-      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
-        with:
-          tool: cargo-deny
+      # Prebuilt release binary, verified against the checksum pinned here
+      # (it matches the .sha256 file cargo-deny publishes next to it). To
+      # bump: change both values, taking the new checksum from the release.
+      - name: install cargo-deny
+        env:
+          DENY_VERSION: "0.22.3"
+          DENY_SHA256: f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
+        run: |
+          name="cargo-deny-${DENY_VERSION}-x86_64-unknown-linux-musl"
+          curl -fsSL --retry 3 -o "${RUNNER_TEMP}/${name}.tar.gz" \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/${DENY_VERSION}/${name}.tar.gz"
+          echo "${DENY_SHA256}  ${RUNNER_TEMP}/${name}.tar.gz" | sha256sum -c -
+          tar -xzf "${RUNNER_TEMP}/${name}.tar.gz" -C "${RUNNER_TEMP}"
+          install -m0755 "${RUNNER_TEMP}/${name}/cargo-deny" ~/.cargo/bin/cargo-deny
+          cargo deny --version
       # Enforces the HTTP-only design: no TLS stack may enter the tree
       # beyond rustls for error reporting. See deny.toml for why.
       - run: cargo deny check bans advisories licenses sources
@@ -72,9 +134,15 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          shared-key: test
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: cargo-test-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', '**/Cargo.toml', 'Cargo.lock') }}
+          restore-keys: cargo-test-${{ runner.os }}-
       - run: cargo test --all-features
 
   # This crate contains hand-written DHCP and DNS wire codecs. An alignment
@@ -86,9 +154,20 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
-        with:
-          tool: cross
+      # Same step as in `build` below and in release.yml; keep all three
+      # in step. cross publishes no checksums for 0.2.5, so the pinned
+      # value was computed from the release asset. The version matches
+      # the cross-rs images pinned in Cross.toml.
+      - name: install cross
+        env:
+          CROSS_VERSION: "0.2.5"
+          CROSS_SHA256: a486cefa6cb486971b97be321ea9dfc2e90c1979550295314a368f53fab6d588
+        run: |
+          curl -fsSL --retry 3 -o "${RUNNER_TEMP}/cross.tar.gz" \
+            "https://github.com/cross-rs/cross/releases/download/v${CROSS_VERSION}/cross-x86_64-unknown-linux-musl.tar.gz"
+          echo "${CROSS_SHA256}  ${RUNNER_TEMP}/cross.tar.gz" | sha256sum -c -
+          tar -xzf "${RUNNER_TEMP}/cross.tar.gz" -C ~/.cargo/bin cross
+          cross --version
       - run: cross test --target armv7-unknown-linux-musleabihf
 
   build:
@@ -114,12 +193,25 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          key: ${{ matrix.target }}
-      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
-        with:
-          tool: cross
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: cargo-build-${{ matrix.target }}-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', '**/Cargo.toml', 'Cargo.lock', 'Cross.toml') }}
+          restore-keys: cargo-build-${{ matrix.target }}-${{ runner.os }}-
+      - name: install cross
+        env:
+          CROSS_VERSION: "0.2.5"
+          CROSS_SHA256: a486cefa6cb486971b97be321ea9dfc2e90c1979550295314a368f53fab6d588
+        run: |
+          curl -fsSL --retry 3 -o "${RUNNER_TEMP}/cross.tar.gz" \
+            "https://github.com/cross-rs/cross/releases/download/v${CROSS_VERSION}/cross-x86_64-unknown-linux-musl.tar.gz"
+          echo "${CROSS_SHA256}  ${RUNNER_TEMP}/cross.tar.gz" | sha256sum -c -
+          tar -xzf "${RUNNER_TEMP}/cross.tar.gz" -C ~/.cargo/bin cross
+          cross --version
       - run: cross build --release --locked --target ${{ matrix.target }}
       - run: install -D target/${{ matrix.target }}/release/wifi-connect dist/wifi-connect-${{ matrix.arch }}
 
