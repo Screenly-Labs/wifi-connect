@@ -36,7 +36,7 @@ jobs:
           persist-credentials: false
       - name: every uses is an allowlisted owner pinned by SHA
         run: |
-          allowed='actions|github|docker|oven-sh|sigstore|snapcore|softprops'
+          allowed='actions|github|docker|oven-sh|sigstore|snapcore'
           status=0
           # Every `uses:` line, as file:line:text. Comments are skipped.
           refs="$(grep -rnE '^[[:space:]]*(-[[:space:]]*)?uses:' .github || true)"
