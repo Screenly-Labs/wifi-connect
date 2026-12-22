@@ -14,8 +14,8 @@
 //! sibling container — can reach it). Neither is a sound contract. This
 //! file is: one atomic write, one documented schema, no HTTP.
 //!
-//! **Presence is the liveness signal.** The file is written once a portal
-//! run has committed to raising the access point, and removed when the
+//! **`portal_active: true` is the liveness signal.** That file is
+//! written once a portal run has committed to raising the access point, and removed when the
 //! run ends, whatever the outcome. It is deliberately NOT written by the
 //! runs that exit immediately because the device turned out to be online
 //! — those runs are why the QR files, which are written before that check,
@@ -30,6 +30,21 @@
 //! `heartbeat_interval_s` for as long as the portal is running, and a
 //! file that has stopped beating is a portal that has stopped running,
 //! whatever `portal_active` says.
+//!
+//! **One exception to "presence means a portal": a device that can never
+//! host one.** A radio whose driver cannot run as an access point
+//! (rtl8xxxu, say), no radio, one NetworkManager does not manage, or one
+//! that is blocked ends the run in preflight with exit 3 or 4, before any
+//! portal exists. Without a word from us the host's setup screen simply
+//! never appears and the person in front of it is left guessing. So that
+//! run writes this same file with `portal_active: false` and an
+//! `unavailable` object saying why, and leaves it in place on exit — it
+//! describes the hardware, not a process, and the host needs it most
+//! while nothing is running. The next run whose preflight finds a radio
+//! able to host a portal removes it (or replaces it with a live portal).
+//! A run that cannot decide, NetworkManager being unreachable, leaves it
+//! as it was. This is what took `schema` to 2: presence alone stopped
+//! meaning "a portal is live", and `portal_active` is now the answer.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -39,6 +54,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 use tracing::{error, info, warn};
 
+use crate::nm::NetworkError;
 use crate::private_file;
 use crate::qr;
 use crate::secret::Secret;
@@ -47,7 +63,10 @@ use crate::ssid::Ssid;
 /// Bumped only for a change a consumer must be told about: a removed
 /// field, or a field whose meaning changes. Adding a field does not bump
 /// it, so parse leniently and ignore what you do not know.
-pub const SCHEMA: u32 = 1;
+///
+/// 2: the file may exist with `portal_active: false` (see
+/// [`UnavailableState`]), so its presence is no longer the whole answer.
+pub const SCHEMA: u32 = 2;
 
 /// How often the heartbeat is refreshed.
 ///
@@ -85,9 +104,11 @@ impl fmt::Display for Security {
 #[derive(Debug, Clone, Serialize)]
 pub struct PortalState {
     pub schema: u32,
-    /// Always `true` in a file that exists. It is written out rather than
+    /// Always `true` for a live portal. It is written out rather than
     /// implied so that a consumer which reads a partial or substituted
-    /// file fails closed instead of treating "parsed at all" as "live".
+    /// file fails closed instead of treating "parsed at all" as "live" —
+    /// and, since schema 2, because a file saying no portal is possible
+    /// ([`UnavailableState`]) carries `false` here.
     pub portal_active: bool,
     /// The name on the air, suffix included — not the configured prefix.
     pub ssid: String,
@@ -282,6 +303,135 @@ impl Drop for StateFile {
     }
 }
 
+/// Why no portal is possible on this device, as a stable identifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UnavailableCode {
+    /// No WiFi device was found. Exit 3.
+    NoWifiDevice,
+    /// The adapter's driver does not support access-point mode. Exit 4.
+    ApUnsupported,
+    /// NetworkManager does not manage the adapter. Exit 4.
+    Unmanaged,
+    /// rfkill or a hardware switch blocks the radio. Exit 4.
+    RadioBlocked,
+}
+
+/// The reason, as the `unavailable` object.
+#[derive(Debug, Clone, Serialize)]
+pub struct Unavailable {
+    pub code: UnavailableCode,
+    /// A one-line English explanation, the same text the log carries.
+    /// For display as a fallback; switch on `code`, not on this.
+    pub message: String,
+    /// The adapter concerned, when there is one.
+    pub interface: Option<String>,
+    /// Its kernel driver, when known: what a person needs to look up
+    /// whether a different adapter would work.
+    pub driver: Option<String>,
+    /// The process exit code the run ended with (3 or 4).
+    pub exit_code: u8,
+}
+
+/// The state file of a run that found no portal is possible here.
+///
+/// Field order is the order on disk, matching [`PortalState`] where the
+/// two overlap so that a consumer — or a person with `cat` — sees
+/// `portal_active` first either way.
+#[derive(Debug, Clone, Serialize)]
+pub struct UnavailableState {
+    pub schema: u32,
+    /// Always `false` in this document.
+    pub portal_active: bool,
+    pub unavailable: Unavailable,
+    /// Unix seconds when this run reached the conclusion.
+    pub observed_at_unix: u64,
+}
+
+impl UnavailableState {
+    /// The document for `e`, or `None` when `e` is not a fact about the
+    /// hardware and so says nothing about whether a portal is possible.
+    pub fn from_error(e: &NetworkError, exit_code: u8) -> Option<Self> {
+        let (code, interface, driver) = match e {
+            NetworkError::NoWifiDevice => (UnavailableCode::NoWifiDevice, None, None),
+            NetworkError::ApUnsupported { interface, driver } => (
+                UnavailableCode::ApUnsupported,
+                Some(interface.clone()),
+                Some(driver.clone()).filter(|d| !d.is_empty()),
+            ),
+            NetworkError::Unmanaged(interface) => {
+                (UnavailableCode::Unmanaged, Some(interface.clone()), None)
+            }
+            NetworkError::RadioBlocked => (UnavailableCode::RadioBlocked, None, None),
+            _ => return None,
+        };
+        Some(Self {
+            schema: SCHEMA,
+            portal_active: false,
+            unavailable: Unavailable {
+                code,
+                message: e.to_string(),
+                interface,
+                driver,
+                exit_code,
+            },
+            observed_at_unix: now_unix(),
+        })
+    }
+
+    /// Write the file, and deliberately return no guard: it is meant to
+    /// outlive the run. Best-effort like [`PortalState::publish`].
+    pub fn publish(&self, path: &Path) {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
+            && let Err(e) = private_file::create_dir(parent)
+        {
+            error!(
+                error = %e,
+                path = %parent.display(),
+                "could not create the state file's directory"
+            );
+            return;
+        }
+        let mut json = match serde_json::to_vec_pretty(self) {
+            Ok(j) => j,
+            Err(e) => {
+                error!(error = %e, "could not serialise the unavailable state");
+                return;
+            }
+        };
+        json.push(b'\n');
+        match private_file::write(path, &json) {
+            Ok(()) => info!(
+                path = %path.display(),
+                code = ?self.unavailable.code,
+                "wrote the state file: no portal is possible on this device"
+            ),
+            Err(e) => error!(
+                error = %e,
+                path = %path.display(),
+                "could not write the state file"
+            ),
+        }
+    }
+}
+
+/// Remove a state file an earlier run left behind: this run's preflight
+/// found a radio that can host a portal, so a "no portal is possible"
+/// file no longer holds — and no live portal can own the file yet, since
+/// this is called before one is published.
+pub fn clear(path: &Path) {
+    match std::fs::remove_file(path) {
+        Ok(()) => info!(path = %path.display(), "removed a state file left by an earlier run"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => warn!(
+            error = %e,
+            path = %path.display(),
+            "could not remove an earlier run's state file; the host may \
+             still report that no portal is possible"
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -340,8 +490,9 @@ mod tests {
         let guard = wpa_state().publish(&path).expect("should have written");
         let v = read_json(&path);
 
-        assert_eq!(v["schema"], 1);
+        assert_eq!(v["schema"], 2);
         assert_eq!(v["portal_active"], true);
+        assert!(v.get("unavailable").is_none());
         assert_eq!(v["ssid"], "Anthias Setup-G4VV");
         assert_eq!(v["security"], "wpa");
         assert_eq!(v["passphrase"], "brave-plum-42");
@@ -575,5 +726,124 @@ mod tests {
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.ends_with("}\n"), "no trailing newline: {text:?}");
         assert!(text.contains("\n  \"ssid\""), "not indented: {text:?}");
+    }
+
+    /// The contract for a device that can never host a portal — the
+    /// case from the field report (WIFI-CONNECT-C: rtl8xxxu on wlan0).
+    #[test]
+    fn an_adapter_without_ap_mode_is_reported_with_its_driver() {
+        let dir = Scratch::new("ap-unsupported");
+        let path = dir.join("state.json");
+        let e = NetworkError::ApUnsupported {
+            interface: "wlan0".into(),
+            driver: "rtl8xxxu".into(),
+        };
+
+        UnavailableState::from_error(&e, 4).unwrap().publish(&path);
+        let v = read_json(&path);
+
+        assert_eq!(v["schema"], 2);
+        assert_eq!(v["portal_active"], false);
+        let u = &v["unavailable"];
+        assert_eq!(u["code"], "ap-unsupported");
+        assert_eq!(
+            u["message"],
+            "the WiFi adapter wlan0 cannot operate as an access point (driver: rtl8xxxu)"
+        );
+        assert_eq!(u["interface"], "wlan0");
+        assert_eq!(u["driver"], "rtl8xxxu");
+        assert_eq!(u["exit_code"], 4);
+        assert!(v["observed_at_unix"].as_u64().unwrap() > 1_700_000_000);
+        // Nothing a consumer could mistake for a portal to join.
+        for field in [
+            "ssid",
+            "passphrase",
+            "qr_payload",
+            "portal_url",
+            "heartbeat_unix",
+        ] {
+            assert!(v.get(field).is_none(), "{field} present");
+        }
+        // Same protection as a live state file.
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640, "mode was {mode:o}");
+    }
+
+    #[test]
+    fn every_hardware_fact_has_a_stable_code() {
+        let cases = [
+            (NetworkError::NoWifiDevice, "no-wifi-device"),
+            (
+                NetworkError::ApUnsupported {
+                    interface: "wlan0".into(),
+                    driver: String::new(),
+                },
+                "ap-unsupported",
+            ),
+            (NetworkError::Unmanaged("wlan0".into()), "unmanaged"),
+            (NetworkError::RadioBlocked, "radio-blocked"),
+        ];
+        for (e, code) in cases {
+            let s = UnavailableState::from_error(&e, 4).unwrap();
+            let v = serde_json::to_value(&s).unwrap();
+            assert_eq!(v["unavailable"]["code"], code, "{e}");
+        }
+    }
+
+    /// An empty driver string is "unknown", not a driver called "".
+    #[test]
+    fn an_unknown_driver_is_null() {
+        let e = NetworkError::ApUnsupported {
+            interface: "wlan0".into(),
+            driver: String::new(),
+        };
+        let v = serde_json::to_value(UnavailableState::from_error(&e, 4).unwrap()).unwrap();
+        assert!(v["unavailable"]["driver"].is_null());
+    }
+
+    /// Failures someone can fix, or that leave the question undecided,
+    /// say nothing about the hardware and must not overwrite the file.
+    #[test]
+    fn other_failures_are_not_hardware_facts() {
+        for e in [
+            NetworkError::Unreachable("bus".into()),
+            NetworkError::ApFailed("x".into()),
+            NetworkError::PortalUnavailable("in use".into()),
+            NetworkError::Other("x".into()),
+        ] {
+            assert!(UnavailableState::from_error(&e, 1).is_none(), "{e}");
+        }
+    }
+
+    /// A live portal replaces an earlier "unavailable" outright: it is
+    /// the same path, and the guard then removes it on exit as usual.
+    #[test]
+    fn a_live_portal_replaces_an_unavailable_state() {
+        let dir = Scratch::new("replace");
+        let path = dir.join("state.json");
+        UnavailableState::from_error(&NetworkError::RadioBlocked, 4)
+            .unwrap()
+            .publish(&path);
+
+        let guard = wpa_state().publish(&path).expect("should have written");
+        let v = read_json(&path);
+        assert_eq!(v["portal_active"], true);
+        assert!(v.get("unavailable").is_none());
+
+        drop(guard);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn clearing_removes_the_file_and_tolerates_its_absence() {
+        let dir = Scratch::new("clear");
+        let path = dir.join("state.json");
+        UnavailableState::from_error(&NetworkError::NoWifiDevice, 3)
+            .unwrap()
+            .publish(&path);
+        assert!(path.exists());
+        clear(&path);
+        assert!(!path.exists());
+        clear(&path);
     }
 }

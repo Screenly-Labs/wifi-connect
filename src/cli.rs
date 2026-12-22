@@ -213,26 +213,21 @@ pub struct Cli {
     /// payload and the portal's address, in one atomic write with a
     /// documented schema (see `portal_state`, and the README). Written
     /// once the run commits to raising the access point and removed when
-    /// it ends, so its presence answers "is a portal up" without anyone
+    /// it ends, so `portal_active` answers "is a portal up" without anyone
     /// probing a listener that is deliberately unreachable from
     /// elsewhere on the network.
+    ///
+    /// The one exception: a device that can never host a portal (no
+    /// WiFi device, or one that cannot run as an access point, is not
+    /// managed, or is blocked — exit 3 or 4) gets this file with
+    /// `portal_active: false` and an `unavailable` object saying why,
+    /// left in place until a later run finds a radio that can.
     ///
     /// It carries the passphrase in plain text and is written 0640, like
     /// the QR files. Put it somewhere the host application can read and
     /// the network cannot.
     #[arg(long, env = "WIFI_CONNECT_STATE_FILE")]
     pub state_file: Option<PathBuf>,
-
-    /// Write why this device cannot host a portal, as JSON, to this path.
-    ///
-    /// The counterpart to `--state-file` for the runs that never get that
-    /// far: no WiFi device (exit 3), or one that cannot run as an access
-    /// point, is not managed by NetworkManager, or is blocked (exit 4).
-    /// Carries a stable `code` plus the interface and driver (see
-    /// `host_status`, and the README). Left in place on exit, and removed
-    /// by the next run that finds a radio able to host a portal.
-    #[arg(long, env = "WIFI_CONNECT_STATUS_FILE")]
-    pub status_file: Option<PathBuf>,
 
     /// Wait this many seconds before exiting once the device is online.
     /// 0 (the default) exits immediately.
@@ -939,15 +934,6 @@ mod tests {
 
     /// The state file is opt-in: an integrator who does not ask for one
     /// must not find a passphrase written into their working directory.
-    #[test]
-    fn the_status_file_is_off_unless_a_path_is_given() {
-        assert_eq!(cli(&[]).status_file, None);
-        assert_eq!(
-            cli(&["--status-file", "/data/hotspot/status.json"]).status_file,
-            Some(PathBuf::from("/data/hotspot/status.json"))
-        );
-    }
-
     #[test]
     fn the_state_file_is_off_unless_a_path_is_given() {
         assert_eq!(cli(&[]).state_file, None);

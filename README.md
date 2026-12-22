@@ -509,7 +509,7 @@ wifi-connect --state-file /data/hotspot/state.json
 
 ```json
 {
-  "schema": 1,
+  "schema": 2,
   "portal_active": true,
   "ssid": "Anthias Setup-G4VV",
   "security": "wpa",
@@ -525,9 +525,12 @@ wifi-connect --state-file /data/hotspot/state.json
 }
 ```
 
-**Presence is the liveness signal.** The file appears once a run has
-committed to raising the access point and is removed when the run ends,
-on every exit including the failures. It is deliberately not written by
+**`portal_active: true` is the liveness signal.** A file saying so
+appears once a run has committed to raising the access point and is
+removed when the run ends, on every exit including the failures. (Up to
+schema 1 presence alone was the signal; see [When no portal is
+possible](#when-no-portal-is-possible) for the one file that exists with
+`portal_active: false`.) It is deliberately not written by
 the runs that exit immediately because the device turned out to be
 online. The `--qr-output` files follow the same rule (they are written
 only once a run has committed to a portal), but they are written before
@@ -561,7 +564,9 @@ Notes for consumers:
   otherwise hide its real address from its own operator. `interface` is
   the device the portal is on, resolved rather than taken from the flag.
 - Parse leniently: new fields may appear without `schema` changing. It
-  is bumped only when a field is removed or changes meaning.
+  is bumped only when a field is removed or changes meaning. It went to
+  `2` when the file started to exist with `portal_active: false`; a
+  consumer that already checked `portal_active` needs no change.
 - **Check the heartbeat, not just the file.** `heartbeat_unix` is
   refreshed every `heartbeat_interval_s` while the portal runs. A file
   whose heartbeat is older than a few intervals is a portal that died
@@ -577,29 +582,25 @@ Notes for consumers:
   atomically, and never through a symlink at the target — put it
   somewhere the host application can read and the network cannot.
 
-### When no portal is possible: `--status-file`
+### When no portal is possible
 
-`state.json` only ever describes a portal that is coming up. A device that
-can never raise one — no WiFi adapter, or an adapter whose driver cannot
-run as an access point (`rtl8xxxu`, for example) — ends its run in
-preflight with exit 3 or 4, before that file is written, and its setup
-screen would otherwise just never appear. `--status-file` tells the host
-why:
-
-```bash
-wifi-connect --state-file /data/hotspot/state.json \
-             --status-file /data/hotspot/status.json
-```
+A device that can never raise a portal — no WiFi adapter, or an adapter
+whose driver cannot run as an access point (`rtl8xxxu`, for example) —
+ends its run in preflight with exit 3 or 4. So that its setup screen
+can say why instead of never appearing, that run writes the same
+`--state-file` with `portal_active: false` and an `unavailable` object:
 
 ```json
 {
-  "schema": 1,
-  "portal_possible": false,
-  "code": "ap-unsupported",
-  "message": "the WiFi adapter wlan0 cannot operate as an access point (driver: rtl8xxxu)",
-  "interface": "wlan0",
-  "driver": "rtl8xxxu",
-  "exit_code": 4,
+  "schema": 2,
+  "portal_active": false,
+  "unavailable": {
+    "code": "ap-unsupported",
+    "message": "the WiFi adapter wlan0 cannot operate as an access point (driver: rtl8xxxu)",
+    "interface": "wlan0",
+    "driver": "rtl8xxxu",
+    "exit_code": 4
+  },
   "observed_at_unix": 1761048000
 }
 ```
@@ -611,22 +612,18 @@ wifi-connect --state-file /data/hotspot/state.json \
 | `unmanaged` | 4 | NetworkManager does not manage the adapter. |
 | `radio-blocked` | 4 | rfkill or a hardware switch blocks the radio. |
 
-Notes for consumers:
-
-- **It describes the last decided preflight, not a running process.** It is
-  written when a run ends on one of the facts above and **left in place on
-  exit** — the host needs it most while nothing is running. It is removed
-  by the next run that finds a radio able to host a portal, whether or not
-  a portal then turns out to be needed. A run that cannot decide
+- **It describes the hardware, not a running process,** so unlike a live
+  portal's file it is **left in place on exit** and carries no
+  heartbeat — the host needs it most while nothing is running. The next
+  run whose preflight finds a radio able to host a portal removes it,
+  or replaces it with a live portal's. A run that cannot decide
   (NetworkManager unreachable, exit 5) leaves it as it was.
 - Switch on `code`; `message` is English, for a fallback display and for
-  logs. Treat an unknown `code` as "no portal possible" and show `message`.
-- `interface` and `driver` are `null` when there is nothing to name
-  (`no-wifi-device`, `radio-blocked`, or a driver NetworkManager did not
-  report).
-- Same `schema` rules as `state.json`: parse leniently; new fields and new
-  codes may appear without a bump.
-- It holds no secret, but is written the same way (`0640`, atomically).
+  logs. Treat an unknown `code` as "no portal possible" and show
+  `message`.
+- `interface` and `driver` are `null` when there is nothing to name.
+- None of the portal fields (`ssid`, `passphrase`, `portal_url`, …) are
+  present. Check `portal_active` before reading them.
 
 ## The setup network's name
 
@@ -669,8 +666,7 @@ A run ends in one of these. They matter to whoever writes the unit file:
 and belong in `SuccessExitStatus=`. The rest are worth surfacing as a
 failed unit. A host application that wants the reason behind a `3` or `4`
 — to tell the person in front of the screen — should read
-[`--status-file`](#when-no-portal-is-possible---status-file) rather than
-the exit code.
+[`--state-file`](#when-no-portal-is-possible) rather than the exit code.
 
 | code | meaning | actionable? |
 | --- | --- | --- |
