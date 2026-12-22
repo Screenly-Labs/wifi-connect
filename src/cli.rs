@@ -213,9 +213,15 @@ pub struct Cli {
     /// payload and the portal's address, in one atomic write with a
     /// documented schema (see `portal_state`, and the README). Written
     /// once the run commits to raising the access point and removed when
-    /// it ends, so its presence answers "is a portal up" without anyone
+    /// it ends, so `portal_active` answers "is a portal up" without anyone
     /// probing a listener that is deliberately unreachable from
     /// elsewhere on the network.
+    ///
+    /// The one exception: a device that can never host a portal (no
+    /// WiFi device, or one that cannot run as an access point, is not
+    /// managed, or is blocked — exit 3 or 4) gets this file with
+    /// `portal_active: false` and an `unavailable` object saying why,
+    /// left in place until a later run finds a radio that can.
     ///
     /// It carries the passphrase in plain text and is written 0640, like
     /// the QR files. Put it somewhere the host application can read and
