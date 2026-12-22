@@ -577,6 +577,57 @@ Notes for consumers:
   atomically, and never through a symlink at the target — put it
   somewhere the host application can read and the network cannot.
 
+### When no portal is possible: `--status-file`
+
+`state.json` only ever describes a portal that is coming up. A device that
+can never raise one — no WiFi adapter, or an adapter whose driver cannot
+run as an access point (`rtl8xxxu`, for example) — ends its run in
+preflight with exit 3 or 4, before that file is written, and its setup
+screen would otherwise just never appear. `--status-file` tells the host
+why:
+
+```bash
+wifi-connect --state-file /data/hotspot/state.json \
+             --status-file /data/hotspot/status.json
+```
+
+```json
+{
+  "schema": 1,
+  "portal_possible": false,
+  "code": "ap-unsupported",
+  "message": "the WiFi adapter wlan0 cannot operate as an access point (driver: rtl8xxxu)",
+  "interface": "wlan0",
+  "driver": "rtl8xxxu",
+  "exit_code": 4,
+  "observed_at_unix": 1761048000
+}
+```
+
+| `code` | Exit | Meaning |
+|---|---|---|
+| `no-wifi-device` | 3 | No WiFi adapter was found. |
+| `ap-unsupported` | 4 | The adapter's driver cannot run as an access point. |
+| `unmanaged` | 4 | NetworkManager does not manage the adapter. |
+| `radio-blocked` | 4 | rfkill or a hardware switch blocks the radio. |
+
+Notes for consumers:
+
+- **It describes the last decided preflight, not a running process.** It is
+  written when a run ends on one of the facts above and **left in place on
+  exit** — the host needs it most while nothing is running. It is removed
+  by the next run that finds a radio able to host a portal, whether or not
+  a portal then turns out to be needed. A run that cannot decide
+  (NetworkManager unreachable, exit 5) leaves it as it was.
+- Switch on `code`; `message` is English, for a fallback display and for
+  logs. Treat an unknown `code` as "no portal possible" and show `message`.
+- `interface` and `driver` are `null` when there is nothing to name
+  (`no-wifi-device`, `radio-blocked`, or a driver NetworkManager did not
+  report).
+- Same `schema` rules as `state.json`: parse leniently; new fields and new
+  codes may appear without a bump.
+- It holds no secret, but is written the same way (`0640`, atomically).
+
 ## The setup network's name
 
 `--portal-ssid` is a *prefix*. Four random characters are appended to it, so
@@ -616,7 +667,10 @@ rather than discovered at the radio.
 A run ends in one of these. They matter to whoever writes the unit file:
 `0`, `3`, `4` and `6` are endings nobody can act on from a service manager,
 and belong in `SuccessExitStatus=`. The rest are worth surfacing as a
-failed unit.
+failed unit. A host application that wants the reason behind a `3` or `4`
+— to tell the person in front of the screen — should read
+[`--status-file`](#when-no-portal-is-possible---status-file) rather than
+the exit code.
 
 | code | meaning | actionable? |
 | --- | --- | --- |

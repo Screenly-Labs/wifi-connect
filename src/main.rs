@@ -14,6 +14,7 @@ mod app;
 mod cli;
 mod dhcp;
 mod dns;
+mod host_status;
 mod http;
 mod nm;
 mod passphrase;
@@ -367,6 +368,9 @@ async fn run(args: Cli, dhcp_range: cli::DhcpRange) -> ExitCode {
     // Decide whether the portal is needed at all before binding a socket.
     let device = match app::preflight(&nm, &run_config).await {
         Ok(None) => {
+            // Preflight found a radio able to host a portal before it
+            // found the device online, so any earlier "cannot" is stale.
+            clear_status(&args);
             wait_before_exit(
                 (),
                 args.wait_before_exit(cli::ExitKind::Online),
@@ -375,7 +379,10 @@ async fn run(args: Cli, dhcp_range: cli::DhcpRange) -> ExitCode {
             .await;
             return ExitCode::from(0);
         }
-        Ok(Some(d)) => d,
+        Ok(Some(d)) => {
+            clear_status(&args);
+            d
+        }
         Err(e) => {
             // NetworkManager leaving the bus (a restart, usually) means we
             // never found out whether a portal was needed. Checking again
@@ -386,7 +393,9 @@ async fn run(args: Cli, dhcp_range: cli::DhcpRange) -> ExitCode {
             } else {
                 (cli::ExitKind::Unproductive, "the portal could not start")
             };
-            let code = app::report(&Err(e)) as u8;
+            let result = Err(e);
+            let code = app::report(&result) as u8;
+            publish_status(&args, &result, code);
             wait_before_exit((), args.wait_before_exit(kind), reason).await;
             return ExitCode::from(code);
         }
@@ -571,6 +580,7 @@ async fn run(args: Cli, dhcp_range: cli::DhcpRange) -> ExitCode {
     };
 
     let code = app::report(&result) as u8;
+    publish_status(&args, &result, code);
 
     // A session that got the device online is the good ending and is
     // re-checked on the online cadence. Anything else held the display
@@ -591,6 +601,25 @@ async fn run(args: Cli, dhcp_range: cli::DhcpRange) -> ExitCode {
     .await;
 
     ExitCode::from(code)
+}
+
+/// Tell the host application why no portal is possible, when the run
+/// ended on a fact about the hardware. Other endings leave the file as it
+/// was: they say nothing about whether the radio could host a portal.
+fn publish_status(args: &Cli, result: &Result<app::Outcome, nm::NetworkError>, code: u8) {
+    if let (Some(path), Err(e)) = (&args.status_file, result)
+        && let Some(status) = host_status::HostStatus::from_error(e, code)
+    {
+        status.publish(path);
+    }
+}
+
+/// Preflight found a radio that can host a portal: drop any status file
+/// an earlier run left saying otherwise.
+fn clear_status(args: &Cli) {
+    if let Some(path) = &args.status_file {
+        host_status::clear(path);
+    }
 }
 
 /// Wait before exiting, so that a restart policy can be a schedule.
